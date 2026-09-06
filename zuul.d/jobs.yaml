@@ -44,6 +44,7 @@
       - ^api-ref/.*$
       - ^doc/.*$
       - ^releasenotes/.*$
+      - ^tox\.ini$
       - ^designate/hacking/.*$
       - ^designate_tempest_plugin/hacking/.*$
 
