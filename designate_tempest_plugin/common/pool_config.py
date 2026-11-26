@@ -13,7 +13,6 @@
 # under the License.
 
 import subprocess
-from itertools import dropwhile
 
 import yaml
 from oslo_log import log as logging
@@ -21,6 +20,15 @@ from tempest import config
 
 CONF = config.CONF
 LOG = logging.getLogger(__name__)
+
+
+def extract_pool_config(output):
+    """Extract show_config YAML, ignoring preceding log messages."""
+    header = 'Pool Configuration:\n-------------------\n'
+    _, separator, configuration = output.partition(header)
+    if not separator:
+        raise ValueError('Pool configuration header not found')
+    return configuration
 
 
 def get_pool_config():
@@ -36,22 +44,19 @@ def get_pool_config():
     try:
         output = subprocess.check_output(
             [manage_path, 'pool', 'show_config', '--all'],
-            stderr=subprocess.STDOUT, text=True)
-    except subprocess.CalledProcessError as e:
-        LOG.error('designate-manage pool show_config failed: %s', e.output)
+            stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as exc:
+        LOG.error('designate-manage pool show_config exited with status %s\n'
+                  'stdout:\n%s\nstderr:\n%s',
+                  exc.returncode, exc.stdout, exc.stderr)
         return None
 
-    # The output starts with a header line ("Pool Configuration:")
-    # followed by a separator, then YAML pool definitions starting
-    # with "- also_notifies:".  Drop everything before that.
-    lines = output.split('\n\n')[0].splitlines()
-    filtered_lines = list(dropwhile(
-        lambda ln: ln.strip() != '- also_notifies: []', lines))
-    if not filtered_lines:
+    try:
+        yaml_data = extract_pool_config(output)
+    except ValueError:
         LOG.warning('No pool configuration found in designate-manage output')
         return None
 
-    yaml_data = '\n'.join(filtered_lines)
     return yaml.safe_load(yaml_data)
 
 

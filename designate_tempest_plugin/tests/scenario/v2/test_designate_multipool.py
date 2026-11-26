@@ -14,7 +14,6 @@
 import os
 import random
 
-from itertools import dropwhile
 from collections import defaultdict
 import testtools
 import yaml
@@ -27,6 +26,7 @@ from tempest.lib import exceptions as lib_exc
 
 from designate_tempest_plugin.tests import base
 from designate_tempest_plugin.common import constants as const
+from designate_tempest_plugin.common import pool_config
 from designate_tempest_plugin.common import waiters
 from designate_tempest_plugin import data_utils as dns_data_utils
 from designate_tempest_plugin.tests import resources
@@ -73,47 +73,45 @@ class DesignateManageTest(base.BaseDnsV2Test):
         if args and isinstance(args, tuple):
             commands_list.extend(args[0])
         try:
-            output = subprocess.check_output(commands_list,
-                    stderr=subprocess.PIPE,
-                    text=True)
-            return output
-        except subprocess.CalledProcessError as e:
-            LOG.error(e.output)
-            LOG.error(e.stderr)
+            return subprocess.check_output(
+                commands_list, stderr=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as exc:
+            raise AssertionError(
+                f'{commands_list!r} exited with status {exc.returncode}\n'
+                f'stdout:\n{exc.stdout}\nstderr:\n{exc.stderr}') from exc
+
+    @classmethod
+    def _show_pool_config(cls, *args):
+        output = cls._run_designate_manage_pool_command('show_config', *args)
+        try:
+            pools = yaml.safe_load(pool_config.extract_pool_config(output))
+        except (ValueError, yaml.YAMLError) as exc:
+            raise AssertionError(
+                f'Could not parse designate-manage pool show_config: {exc}'
+            ) from exc
+        if not isinstance(pools, list) or any(
+            not isinstance(pool, dict) or not pool.get('name')
+            for pool in pools
+        ):
+            raise AssertionError(
+                'designate-manage pool show_config did not return a YAML '
+                'list of named pools')
+        return pools
 
     @classmethod
     def _get_nameservers_in_use(cls):
-        """Executes the 'designate-manage' tool to retrieve all active pools.
-
-        Returns:
-            A list of dictionaries, each representing a pool, for example:
-            [{'pool_id':'ID', 'pool_name':'NAME', 'host':'HOST', 'port':PORT,
-              'tsigkey_id': 'ID or None'}]
-        """
-        lines = cls._run_designate_manage_pool_command(
-            "show_config", "--all").split('\n\n')[0].splitlines()
-        filtered_lines = [line for line in dropwhile(
-            lambda ln: ln.strip() != "- also_notifies: []", lines)][0:]
-        yaml_data = "\n".join(filtered_lines)
-        data = yaml.safe_load(yaml_data)
-        nameservers_list = []
-        try:
-            for pool in data:
-                pool_id = pool.get('id')
-                pool_name = pool.get('name')
-                nameservers = pool.get('nameservers', [])
-                for ns in nameservers:
-                    host = ns.get('host')
-                    port = ns.get('port')
-                    if host and port:
-                        nameservers_list.append(
-                            {'pool_id': pool_id, 'pool_name': pool_name,
-                             'host': host, 'port': port,
-                             'tsigkey_id': ns.get('tsigkey_id')})
-            return nameservers_list
-        except Exception as e:
-            LOG.warning('Failed to extract nameservers with:{}'.format(str(e)))
-            return None
+        """Return the configured nameservers with their pool and TSIG IDs."""
+        nameservers = []
+        for pool in cls._show_pool_config('--all'):
+            for ns in pool['nameservers']:
+                nameservers.append({
+                    'pool_id': pool['id'],
+                    'pool_name': pool['name'],
+                    'host': ns['host'],
+                    'port': ns['port'],
+                    'tsigkey_id': ns.get('tsigkey_id'),
+                })
+        return nameservers
 
 
 def _get_pools_path(name: str) -> str:
@@ -126,10 +124,10 @@ def _get_pools_path(name: str) -> str:
                       'other tests.')
 class DesignateManagePoolTest(DesignateManageTest):
     managed_resource = 'pool'
-    file_attributes_to_num_of_appearances = {  # per each Pool
-        'also_notifies:': 1, 'attributes:': 1, 'description:': 2, 'id:': 1,
-        'name:': 2, 'nameservers:': 1, 'ns_records:': 1, 'targets:': 1
-    }
+    POOL_CONFIG_KEYS = (
+        'also_notifies', 'attributes', 'description', 'id', 'name',
+        'nameservers', 'ns_records', 'targets',
+    )
     MULTIPOOLS_FILE_PATH = "/etc/designate/multiple-pools.yaml"
 
     @classmethod
@@ -167,98 +165,56 @@ class DesignateManagePoolTest(DesignateManageTest):
     @decorators.idempotent_id('ed42f367-e5ba-40d7-a08d-366ad787d21d')
     def test_pool_show_config(self):
         self._update_pools_file(self.MULTIPOOLS_FILE_PATH)
-        pool_config = self._run_designate_manage_pool_command(
-            command='show_config').split('\n\n')[0]
-        self.assertIn('BIND Pool', pool_config)
+        pools = self._show_pool_config()
+        self.assertEqual(['default'], [pool['name'] for pool in pools])
+        self.assertIn('BIND Pool', pools[0]['description'])
 
     @decorators.idempotent_id('ed42f367-e5ba-40d7-a08d-366ad787d21e')
     def test_pool_show_config_all(self):
-        self._update_pools_file(pools_file_path='multiple-pools.yaml')
-        pool_config = self._run_designate_manage_pool_command(
-            'show_config', '--all').split('\n\n')[0]
-
-        pool_config_list = pool_config.split('\n')
-
-        for attribute in self.file_attributes_to_num_of_appearances:
-            num_of_occurrences = sum(attribute in s for s in pool_config_list)
-            file_attributes_to_num_of_appearances = {
-                'also_notifies:': 2, 'attributes:': 2, 'description:': 4,
-                'id:': 2, 'name:': 7, 'nameservers:': 2, 'ns_records:': 2,
-                'targets:': 2
-            }
-            err_msg = (f'{attribute} was supposed to appear '
-                       f'{file_attributes_to_num_of_appearances[attribute]} '
-                       'times on the designate-manage output, but '
-                       f'it appeared {num_of_occurrences} times.')
-            self.assertEqual(
-                file_attributes_to_num_of_appearances[attribute],
-                num_of_occurrences, err_msg)
+        pools_path = _get_pools_path('multiple-pools.yaml')
+        self._update_pools_file(pools_path)
+        pools = self._show_pool_config('--all')
+        self.assertCountEqual(
+            ['default', 'pool-2'], [pool['name'] for pool in pools])
+        expected_targets = {
+            pool['name']: [(target['type'], target['description'])
+                           for target in pool['targets']]
+            for pool in self._load_config(pools_path)
+        }
+        for pool in pools:
+            for key in self.POOL_CONFIG_KEYS:
+                self.assertIn(key, pool)
+            self.assertCountEqual(
+                expected_targets[pool['name']],
+                [(target['type'], target['description'])
+                 for target in pool['targets']],
+                f"Unexpected targets for pool {pool['name']}")
 
     @decorators.idempotent_id('ed42f367-e5ba-40d7-a08d-366ad787d220')
     def test_pool_update_multiple_pools_without_delete(self):
-
-        # Updating to multiple-pools.yaml with --delete
         self._update_pools_file(pools_file_path='multiple-pools.yaml')
 
-        # Updating to other-pools.yaml without --delete. There should be 5
-        # pools after the update
         pools_yaml_path = _get_pools_path(name='other-pools.yaml')
         self._run_designate_manage_pool_command(
-            'update',
-            '--file',
-            pools_yaml_path,
-        )
+            'update', '--file', pools_yaml_path)
 
-        pool_config = self._run_designate_manage_pool_command(
-            'show_config', '--all').split('\n\n')[0]
-
-        pool_config_list = pool_config.split('\n')
-        for attribute in self.file_attributes_to_num_of_appearances:
-            num_of_occurrences = sum(attribute in s for s in pool_config_list)
-            file_attributes_to_num_of_appearances = {
-                'also_notifies:': 3, 'attributes:': 3, 'description:': 6,
-                'id:': 3, 'name:': 11, 'nameservers:': 3, 'ns_records:': 3,
-                'targets:': 3
-            }
-            err_msg = (f'{attribute} was supposed to appear '
-                       f'{file_attributes_to_num_of_appearances[attribute]} '
-                       'times on the designate-manage output, but '
-                       f'it appeared {num_of_occurrences} times.')
-            self.assertEqual(
-                file_attributes_to_num_of_appearances[attribute],
-                num_of_occurrences, err_msg)
+        pools = self._show_pool_config('--all')
+        self.assertCountEqual(
+            ['default', 'pool-2', 'other_pool2'],
+            [pool['name'] for pool in pools])
 
     @decorators.idempotent_id('ed42f367-e5ba-40d7-a08d-366ad787d223')
     def test_pool_update_multiple_pools_dry_run(self):
         self._update_pools_file(pools_file_path='multiple-pools.yaml')
+        before = self._show_pool_config('--all')
+        self.assertCountEqual(
+            ['default', 'pool-2'], [pool['name'] for pool in before])
 
         pools_yaml_path = _get_pools_path(name='other-pools.yaml')
         self._run_designate_manage_pool_command(
-            'update',
-            '--file',
-            pools_yaml_path,
-            '--dry-run'
-        )
+            'update', '--file', pools_yaml_path, '--dry-run')
 
-        pool_config = self._run_designate_manage_pool_command(
-            'show_config', '--all').split('\n\n')[0]
-
-        pool_config_list = pool_config.split('\n')
-
-        for attribute in self.file_attributes_to_num_of_appearances:
-            num_of_occurrences = sum(attribute in s for s in pool_config_list)
-            file_attributes_to_num_of_appearances = {
-                'also_notifies:': 2, 'attributes:': 2, 'description:': 4,
-                'id:': 2, 'name:': 7, 'nameservers:': 2, 'ns_records:': 2,
-                'targets:': 2
-            }
-            err_msg = (f'{attribute} was supposed to appear '
-                       f'{file_attributes_to_num_of_appearances[attribute]} '
-                       'times on the designate-manage output, but '
-                       f'it appeared {num_of_occurrences} times.')
-            self.assertEqual(
-                file_attributes_to_num_of_appearances[attribute],
-                num_of_occurrences, err_msg)
+        self.assertCountEqual(before, self._show_pool_config('--all'))
 
     @decorators.idempotent_id('ed42f367-e5ba-40d7-a08d-366ad787d224')
     def test_pool_generate_file(self):
@@ -278,13 +234,9 @@ class DesignateManagePoolTest(DesignateManageTest):
             pool_idx = random.randint(0, len(pools_conf) - 1)
         else:
             pool_idx = 0
-        pool = yaml.safe_dump(pools_conf[pool_idx]).split('\n')
-
-        for attribute in self.file_attributes_to_num_of_appearances:
-            self.assertTrue(
-                any(attribute in s for s in pool),
-                f'{attribute} not in {pool}'
-            )
+        pool = pools_conf[pool_idx]
+        for key in self.POOL_CONFIG_KEYS:
+            self.assertIn(key, pool)
         if os.path.exists(temp_pools_yaml_conf_path):
             os.remove(temp_pools_yaml_conf_path)
 
@@ -328,10 +280,8 @@ class DesignateMultiPoolTest(DesignateManagePoolTest):
     @decorators.idempotent_id('c0648f53-4114-45bd-8792-462a82f69d32')
     def test_create_zone_per_pool(self):
         nameservers_in_use = self._get_nameservers_in_use()
-        if not nameservers_in_use:
-            raise self.skipException(
-                'Failed to retrieve nameservers from designate-manage. '
-                'Cannot proceed with multi-pool testing.')
+        self.assertTrue(
+            nameservers_in_use, 'designate-manage returned no nameservers')
 
         nameservers_by_pool = defaultdict(list)
         for ns in nameservers_in_use:
@@ -442,10 +392,8 @@ class DesignateMultiPoolTest(DesignateManagePoolTest):
 
         LOG.info("Retrieving pools 'in use' and validating test requirements.")
         nameservers = self._get_nameservers_in_use()
-        if not nameservers:
-            raise self.skipException(
-                'Failed to retrieve nameservers from designate-manage. '
-                'Cannot proceed with multi-pool testing.')
+        self.assertTrue(
+            nameservers, 'designate-manage returned no nameservers')
         if len(nameservers) < 2:
             skip_msg = (
                 "Detected nameservers: {} At least 2 nameservers are required"
